@@ -78,6 +78,72 @@ describe('error_message', () => {
         'main.nako3'
       ], NakoSyntaxError)
     })
+    it('プロパティ参照が未解決のとき内部型名ではなくソース表記で表示する (#2692)', () => {
+      cmp('ホゲは{hoge:1}。ホゲ$hoge', [
+        '不完全な文です。',
+        'プロパティ参照『ホゲ$hoge』が解決していません。',
+        'main.nako3'
+      ], NakoSyntaxError)
+    })
+    it('配列参照が未解決のとき内部型名ではなくソース表記で表示する (#2692)', () => {
+      cmp('Aは[1,2]。A@0', [
+        '不完全な文です。',
+        '配列参照『A@0』が解決していません。',
+        'main.nako3'
+      ], NakoSyntaxError)
+    })
+    it('値への後置参照が未解決のとき内部型名ではなくソース表記で表示する (#2692)', () => {
+      cmp('Aは[[9]]。A@0@0', [
+        '不完全な文です。',
+        '配列参照『A@0@0』が解決していません。',
+        'main.nako3'
+      ], NakoSyntaxError)
+    })
+    it('添字の後ろのプロパティもソース表記で表示する (#2692)', () => {
+      // 『$b』は文字列ノードとして添字と一緒に保持されるため、『@b』と表示しないこと
+      cmp('Aは[{b:1}]。A@0$b', [
+        '不完全な文です。',
+        '配列参照『A@0$b』が解決していません。',
+        'main.nako3'
+      ], NakoSyntaxError)
+      cmp('ホゲは{a:[{b:1}]}。ホゲ$a@0$b', [
+        '不完全な文です。',
+        '配列参照『ホゲ$a@0$b』が解決していません。',
+        'main.nako3'
+      ], NakoSyntaxError)
+    })
+    it('添字が式のときもソース表記で表示する (#2692)', () => {
+      cmp('Aは[1,2]。N=0。A@(N+1)', [
+        '不完全な文です。',
+        '配列参照『A@N+1』が解決していません。',
+        'main.nako3'
+      ], NakoSyntaxError)
+    })
+    it('未解決の単語レポートでもプロパティ参照をソース表記で表示する (#2692)', () => {
+      cmp('ホゲは{hoge:1}。ホゲ$hoge ホゲ$hogeを表示', [
+        '未解決の単語があります: [プロパティ参照『ホゲ$hoge』]',
+        'main.nako3'
+      ], NakoSyntaxError)
+    })
+    it('関数定義の『ここまで』エラーで次の語句が記号のときは直前の文の確認を促す (#2692)', () => {
+      cmp('●テストとは\n  1を表示。\n@0を表示。', [
+        '『ここまで』がありません。関数定義の末尾に必要です。『@』の前に『ここまで』を記述してください。',
+        'なお、直前の文が正しく解析できていない場合にもこのエラーになります。直前の文を確認してください。',
+        'main.nako3'
+      ], NakoSyntaxError)
+    })
+    it('関数定義の『ここまで』エラーでファイル末尾のときはトークンのJSONを出さない (#2692)', () => {
+      const nako2 = new NakoCompiler()
+      assert.throws(
+        () => nako2.runSync('●テストとは\n  1を表示。', 'main.nako3'),
+        (err) => {
+          assert(err instanceof NakoSyntaxError)
+          assert(err.message.includes('ファイルの末尾の前に『ここまで』を記述してください。'), err.message)
+          assert(!err.message.includes('"type":"eof"'), err.message)
+          return true
+        }
+      )
+    })
     it('複数のノードが使われていない場合', () => {
       cmp('あ「こんにちは」はは表示', [
         '不完全な文です。',
@@ -196,6 +262,41 @@ describe('error_message', () => {
       compiler.logger.addListener('warn', ({ noColor }) => { log += noColor })
       await compiler.runAsync('!厳しくチェック;xを表示', 'main.nako3')
       assert.strictEqual(log.split('。')[0], '[警告]main.nako3(1行目): 変数『x』は定義されていません')
+    })
+    it('厳しくチェック時、戻り値を明示しない関数がundefinedを返したとき #1933', async () => {
+      const compiler = new NakoCompiler()
+      let log = ''
+      compiler.logger.addListener('warn', ({ noColor }) => { log += noColor })
+      await compiler.runAsync('!厳しくチェック\n●(誰に)挨拶とは\n  (誰)を表示。\nここまで。\n「友人」に挨拶する。', 'main.nako3')
+      assert.ok(log.includes('ユーザ関数『main__挨拶』からundefinedが返されています'), log)
+    })
+    it('厳しくチェック時、『それは戻り値無し』で暗黙の戻り値の警告を抑制できる #1933', async () => {
+      const compiler = new NakoCompiler()
+      let log = ''
+      compiler.logger.addListener('warn', ({ noColor }) => { log += noColor })
+      await compiler.runAsync('!厳しくチェック\n●(誰に)挨拶とは\n  それは戻り値無し。\n  (誰)を表示。\nここまで。\n「友人」に挨拶する。', 'main.nako3')
+      assert.ok(!log.includes('からundefinedが返されています'), log)
+    })
+    it('厳しくチェック時、値を返す関数では暗黙の戻り値の警告が出ない #1933', async () => {
+      const compiler = new NakoCompiler()
+      let log = ''
+      compiler.logger.addListener('warn', ({ noColor }) => { log += noColor })
+      await compiler.runAsync('!厳しくチェック\n●計算とは\n  それは3*2\nここまで。\n計算して表示。', 'main.nako3')
+      assert.ok(!log.includes('からundefinedが返されています'), log)
+    })
+    it('厳しくチェック時、関数内の無名関数定義があっても外側の関数名で警告する #1933', async () => {
+      const compiler = new NakoCompiler()
+      let log = ''
+      compiler.logger.addListener('warn', ({ noColor }) => { log += noColor })
+      await compiler.runAsync('!厳しくチェック\n●テストとは\n  F=関数(x) それは、x。ここまで。\nここまで。\nテストする。', 'main.nako3')
+      assert.ok(log.includes('ユーザ関数『main__テスト』からundefinedが返されています'), log)
+    })
+    it('厳しくチェックなしでは暗黙の戻り値の警告が出ない #1933', async () => {
+      const compiler = new NakoCompiler()
+      let log = ''
+      compiler.logger.addListener('warn', ({ noColor }) => { log += noColor })
+      await compiler.runAsync('●(誰に)挨拶とは\n  (誰)を表示。\nここまで。\n「友人」に挨拶する。', 'main.nako3')
+      assert.ok(!log.includes('からundefinedが返されています'), log)
     })
     it('存在しない高速化オプションを指定したとき', async () => {
       const compiler = new NakoCompiler()

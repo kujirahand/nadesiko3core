@@ -871,6 +871,22 @@ export class NakoGen {
   }
 
   /**
+   * システム変数『回数』への書き込みを検出したら、コンパイル時に警告を出す #2703
+   * (2027年5月以降はエラーにする予定。それまでは移行期間として警告のみ)
+   * トップレベルの変数は『main__回数』のように接頭辞が付くことがあるため、表示名で判定する。
+   * @param name 変数名
+   * @param node 警告位置を示すノード
+   */
+  warnKaisuAssign (name: string, node: Ast): void {
+    if (NakoGen.getDispVarName(name) !== '回数') { return }
+    this.__self.getLogger().warn(
+      'システム変数『回数』への代入は、2027年5月以降はエラーになります。' +
+      '『回数』はループが管理する定数です。' +
+      '数を数えたい場合は『件数』『カウント』など別の変数名を使ってください。' +
+      '詳細: https://github.com/kujirahand/nadesiko3/issues/2703', node)
+  }
+
+  /**
    * 定義済みの変数の参照
    * @param {string} name
    * @param {Ast} position
@@ -1132,7 +1148,16 @@ export class NakoGen {
     code += block.split('\n').map((line) => '  ' + line).join('\n') + '\n'
     // 関数の最後に、変数「それ」をreturnするようにする
     if (this.speedMode.invalidSore === 0) {
-      code += `  return (${this.varname_get('それ')});\n`
+      const soreCode = this.varname_get('それ')
+      if (this.warnUndefinedReturnUserFunc) {
+        // 厳しくチェック時は、暗黙の戻り値がundefinedなら警告する #1933
+        // ※引数のnameを使う (ブロック内の無名関数定義でthis.defFuncNameが上書きされるため) #1933
+        const funcName: string = (name) ? name : '無名関数'
+        const poolIndex = this.addConstPool(`ユーザ関数『${funcName}』からundefinedが返されています`, [], node.file, node.line)
+        code += `  return (__self.chk(${soreCode}, ${poolIndex}));\n`
+      } else {
+        code += `  return (${soreCode});\n`
+      }
     }
     // パフォーマンスモニタ:ユーザ関数のinject
     code += performanceMonitorInjectAtEnd
@@ -1323,8 +1348,9 @@ export class NakoGen {
    * @param getter 配列の取得用JavaScriptコード
    * @param checkInit 自動初期化を行うかどうか
    * @param isWrite 書き込み(増減)の場合はtrue。配列でない値を既定配列で置き換える
+   * @param keepObject 書き込みでも、辞書などのオブジェクトは置き換えない (#2697)
    */
-  genCheckInitArrayCode(nameNode: Ast, getter: string, checkInit: boolean, isWrite = false): string {
+  genCheckInitArrayCode(nameNode: Ast, getter: string, checkInit: boolean, isWrite = false, keepObject = false): string {
     if (!checkInit || !nameNode || nameNode.type !== 'word') { return getter }
     const varName = String((nameNode as AstStrValue).value)
     const res = this.ensureVarForDNCL(varName)
@@ -1336,7 +1362,7 @@ export class NakoGen {
     // 文字列や辞書を保持する変数への A[n] アクセス(文字の取得等)を壊さないため、
     // 書き込み側(convLetArray・増減)の instanceof Array 判定とは意図的に異なる。
     // 取得式はIIFEで一度だけ評価する (初期化時のみset後に再取得する)
-    const cond = isWrite ? '!(__v instanceof Array)' : '__v == null'
+    const cond = (isWrite && !keepObject) ? '!(__v instanceof Array)' : (isWrite ? "(__v === null || typeof __v !== 'object')" : '__v == null')
     return `((__v) => (${cond} ? (${res.js_set}, ${getter}) : __v))(${getter})`
   }
 
@@ -1388,7 +1414,9 @@ export class NakoGen {
         // PI等のシステム定数と同名の変数への添字代入で定数を配列で上書きしないため
         if (res === null || res.i !== 0) {
           const initArrayCode = res ? res.js_set : this.varname_set(word, arrayDefCode)
-          codeInit += `\n/*配列初期化*/if (!(${name} instanceof Array)) { ${initArrayCode} };\n`
+          // 『ホゲ$a@0=値』のようにプロパティから始まる場合は、辞書を配列で置き換えない (#2697)
+          const needInit = node.checkInitKeepObject ? `(${name} === null || typeof ${name} !== 'object')` : `!(${name} instanceof Array)`
+          codeInit += `\n/*配列初期化*/if (${needInit}) { ${initArrayCode} };\n`
         }
         // tmpVar は中間次元の初期化(添字2個以上)でのみ使う
         if (indexNodes.length > 1) { codeInit += `let ${tmpVar} = ${name};\n` }
@@ -1449,6 +1477,7 @@ export class NakoGen {
       const varName = node.word
       // 定数はループ変数に指定できない #2400
       this.checkVarWritable(varName, node, 'はループ変数に指定できません。別の変数名を指定してください。')
+      this.warnKaisuAssign(varName, node)
       this.varsSet.names.add(varName)
       loopVarSetter = this.varname_set(varName, varI)
     }
@@ -1545,6 +1574,7 @@ export class NakoGen {
       const valueVar = node.word
       // 定数は『反復』のループ変数に指定できない #2400
       this.checkVarWritable(valueVar, node, 'は『反復』のループ変数に指定できません。別の変数名を指定してください。')
+      this.warnKaisuAssign(valueVar, node)
       this.varsSet.names.add(valueVar)
       taisyoPrefex = this.varname_set(valueVar, loopValueVar)
     }
@@ -2238,7 +2268,7 @@ export class NakoGen {
         () => this._convGen(nn, true))
       // DNCLのための初期化処理 ... 初期化していない配列の要素を増減する場合に配列を自動初期化する (#1140)
       // (増減は書き込みなので代入と同じく配列でない値を既定配列で置き換える)
-      const baseName = this.genCheckInitArrayCode(nodeName.name as Ast, baseNameRaw, nodeName.checkInit === true, true)
+      const baseName = this.genCheckInitArrayCode(nodeName.name as Ast, baseNameRaw, nodeName.checkInit === true, true, nodeName.checkInitKeepObject === true)
       const indexList: Ast[] = nodeName.index || []
       preCode = `const ${objVar} = ${baseName};\n`
       let indexCode = ''
@@ -2274,6 +2304,7 @@ export class NakoGen {
       const name: string = (nodeName as AstStrValue).value
       // 定数は増減できない #2400
       this.checkVarWritable(name, node, 'は既に定義済みなので、値を増減することはできません。')
+      this.warnKaisuAssign(name, node)
       let res = this.findVar(name, valueVar)
       if (res === null) {
         this.varsSet.names.add(name)
@@ -2328,6 +2359,8 @@ export class NakoGen {
     const name: string = node.name
     const res = this.findVar(name, value)
     let code = '/*[convLet]*/'
+    // 『回数』への代入は警告する (新規変数として扱われる経路も含む) #2703
+    this.warnKaisuAssign(name, node)
     if (res === null) {
       this.varsSet.names.add(name)
       code = `${this.varname_set(name, value)};`
@@ -2715,11 +2748,21 @@ ${syncMain}(__self)
     'plugin_system_stdio.mjs',
     'plugin_system_timer.mjs'
   ]
+  const usedImportNames = new Set<string>()
   for (const f of opt.importFiles) {
     if (noRegisterFiles.includes(f)) { continue }
-    const ff = 'nako3runtime_' + f.replace(/\.(js|mjs)$/, '').replace(/[^a-zA-Z0-9_]/g, '_')
+    // サニタイズで別パスが同じ識別子になる場合があるため、重複時は連番を付けて一意にする #1865
+    let ff = 'nako3runtime_' + f.replace(/\.(js|mjs)$/, '').replace(/[^a-zA-Z0-9_]/g, '_')
+    if (usedImportNames.has(ff)) {
+      let n = 2
+      while (usedImportNames.has(`${ff}_${n}`)) { n++ }
+      ff = `${ff}_${n}`
+    }
+    usedImportNames.add(ff)
     importNames.push(ff)
-    codeImportFiles += `import ${ff} from './nako3runtime/${f}'\n`
+    // '/' を含む場合は生成ファイルからの相対パス(外部プラグイン) #1865
+    const importPath = f.includes('/') ? `./${f}` : `./nako3runtime/${f}`
+    codeImportFiles += `import ${ff} from ${JSON.stringify(importPath)}\n`
   }
   // ---
   const initCode = gen.getPluginInitCode()
